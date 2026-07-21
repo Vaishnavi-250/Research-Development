@@ -129,12 +129,14 @@ def login():
                 session['full_name'] = user['full_name']
                 session['is_first_visit'] = True
                 
-                # Log the login time
+                # Log the login details
+                ip_addr = request.remote_addr
+                user_agent = request.user_agent.string
                 conn = get_db_connection()
                 conn.execute("""
-                    INSERT INTO login_logs (user_id, username, full_name, role, login_time)
-                    VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
-                """, (user['id'], user['username'], user['full_name'], user['role']))
+                    INSERT INTO login_logs (user_id, username, full_name, role, login_time, ip_address, device_info)
+                    VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP, ?, ?)
+                """, (user['id'], user['username'], user['full_name'], user['role'], ip_addr, user_agent))
                 conn.commit()
                 conn.close()
                 
@@ -205,6 +207,25 @@ def signup():
 
 @app.route('/logout')
 def logout():
+    # Record logout time if user is logged in
+    if 'user_id' in session:
+        try:
+            conn = get_db_connection()
+            # Update the latest active login record for this user
+            conn.execute("""
+                UPDATE login_logs 
+                SET logout_time = CURRENT_TIMESTAMP 
+                WHERE id = (
+                    SELECT id FROM login_logs 
+                    WHERE user_id = ? AND logout_time IS NULL 
+                    ORDER BY login_time DESC LIMIT 1
+                )
+            """, (session['user_id'],))
+            conn.commit()
+            conn.close()
+        except Exception as e:
+            print(f"Error recording logout: {e}")
+
     session.clear()
     return redirect(url_for('login'))
 
@@ -668,6 +689,16 @@ def excel_dashboard():
     status_filter = request.args.get('status', '')
     author_filter = request.args.get('author', '')
     title_filter = request.args.get('title', '')
+    publisher_filter = request.args.get('publisher', '')
+    journal_filter = request.args.get('journal_name', '')
+    scope_filter = request.args.get('scope', '')
+    issn_filter = request.args.get('issn', '')
+    scopus_filter = request.args.get('scopus', '')
+    sci_filter = request.args.get('sci', '')
+    wos_filter = request.args.get('wos', '')
+    year_filter = request.args.get('year', '')
+    collab_author_filter = request.args.get('collab_author', '')
+    journal_status_filter = request.args.get('journal_status', '')
     
     query = 'SELECT * FROM journals WHERE 1=1'
     params = []
@@ -687,6 +718,37 @@ def excel_dashboard():
     if title_filter:
         query += ' AND paper_title LIKE ?'
         params.append(f'%{title_filter}%')
+    if publisher_filter:
+        query += ' AND publisher LIKE ?'
+        params.append(f'%{publisher_filter}%')
+    if journal_filter:
+        query += ' AND journal_name LIKE ?'
+        params.append(f'%{journal_filter}%')
+    if scope_filter:
+        query += ' AND journal_scope = ?'
+        params.append(scope_filter)
+    if issn_filter:
+        query += ' AND issn_number LIKE ?'
+        params.append(f'%{issn_filter}%')
+    if scopus_filter:
+        query += ' AND is_scopus = ?'
+        params.append(int(scopus_filter))
+    if sci_filter:
+        query += ' AND is_sci_scie_ssci = ?'
+        params.append(int(sci_filter))
+    if wos_filter:
+        query += ' AND is_wos = ?'
+        params.append(int(wos_filter))
+    if year_filter:
+        query += ' AND (publication_year = ? OR month_year LIKE ?)'
+        params.append(year_filter)
+        params.append(f'%{year_filter}%')
+    if collab_author_filter:
+        query += ' AND collaborative_authors LIKE ?'
+        params.append(f'%{collab_author_filter}%')
+    if journal_status_filter:
+        query += ' AND journal_status = ?'
+        params.append(journal_status_filter)
         
     query += ' ORDER BY department ASC, paper_title ASC'
     journals = conn.execute(query, params).fetchall()
@@ -718,7 +780,15 @@ def excel_dashboard():
                           stats=stats, 
                           depts=depts,
                           dept_stats=dept_stats,
-                          current_filters={'dept': dept_filter, 'type': type_filter, 'status': status_filter, 'author': author_filter, 'title': title_filter})
+                          current_filters={
+                              'dept': dept_filter, 'type': type_filter, 'status': status_filter,
+                              'author': author_filter, 'title': title_filter,
+                              'publisher': publisher_filter, 'journal_name': journal_filter,
+                              'scope': scope_filter, 'issn': issn_filter,
+                              'scopus': scopus_filter, 'sci': sci_filter, 'wos': wos_filter,
+                              'year': year_filter, 'collab_author': collab_author_filter,
+                              'journal_status': journal_status_filter
+                          })
 
 @app.route('/upload_excel', methods=['POST'])
 @login_required
@@ -736,17 +806,33 @@ def upload_excel():
         file.save(file_path)
         
         try:
-            df = pd.read_excel(file_path)
-            if df.empty:
+            # Read the entire Excel file first (without assuming any header)
+            full_df = pd.read_excel(file_path, header=None)
+            
+            if full_df.empty:
                 return jsonify({'success': False, 'error': 'The Excel file is empty'}), 400
             
-            # Normalize column names: trim and lowercase
+            # Auto-detect header row by finding row with most matching keywords
+            keywords_to_find = ['title', 'journal', 'author', 'dept', 'issn', 'scopus', 'department', 'name']
+            header_row_idx = 0
+            max_matches = 0
+            
+            for idx, row in full_df.iterrows():
+                matches = sum(1 for cell in row if pd.notna(cell) and any(kw in str(cell).lower() for kw in keywords_to_find))
+                if matches > max_matches:
+                    max_matches = matches
+                    header_row_idx = idx
+            
+            # Use detected header row
+            df = pd.read_excel(file_path, header=header_row_idx)
+            
+            # Normalize column names
             df.columns = [str(c).strip().lower() for c in df.columns]
             
             conn = get_db_connection()
             count = 0
             for _, row in df.iterrows():
-                # IMPROVED FUZZY MATCHER
+                # IMPROVED FUZZY MATCHER WITH NORMALIZATION
                 def get_val(df_row, primary_headers, keywords=None, default=None):
                     # 1. Try exact/primary matches
                     for h in primary_headers:
@@ -767,28 +853,52 @@ def upload_excel():
                     
                     return default
 
+                def normalize_bool(val):
+                    if val is None or pd.isna(val): return 0
+                    s = str(val).strip().lower()
+                    if s in ['1', '1.0', 'yes', 'y', '✓', 'true', 'scopus', 'sci', 'wos']: return 1
+                    return 0
+
+                def to_float(val):
+                    if val is None or pd.isna(val): return None
+                    try:
+                        return float(str(val).strip())
+                    except (ValueError, TypeError):
+                        return None
+
                 data = (
                     get_val(row, ['Journal Status'], ['status'], 'Published'),
                     get_val(row, ['Department', 'Department Name', 'Dept', 'Branch', 'Dept.'], ['dept', 'department', 'branch']),
-                    get_val(row, ['Author Position'], ['position']),
+                    get_val(row, ['Author Position', 'Author Prefix'], ['position', 'prefix']),
                     get_val(row, ['Author Name'], ['author', 'name', 'faculty']),
                     get_val(row, ['Collaborative Authors'], ['collaborator', 'co-author'], ''),
-                    get_val(row, ['Paper Title', 'Title of Paper', 'Title'], ['title', 'paper', 'article', 'top']),
+                    get_val(row, ['Paper Title', 'Title of Paper', 'Title of the Paper', 'Title'], ['title', 'research', 'article', 'topic', 'name', 'paper', 'article', 'top']),
                     get_val(row, ['Publisher'], ['publisher', 'press'], ''),
-                    get_val(row, ['Journal Name'], ['journal', 'publication'], ''),
-                    get_val(row, ['Journal Scope'], ['scope', 'field'], ''),
-                    get_val(row, ['Vol/Issue/Page'], ['volume', 'issue', 'page'], ''),
-                    get_val(row, ['Month/Year'], ['month', 'year', 'date'], ''),
-                    get_val(row, ['ISSN'], ['issn'], ''),
-                    get_val(row, ['Scopus'], ['scopus'], 0),
-                    get_val(row, ['SCI'], ['sci'], 0),
-                    get_val(row, ['WoS'], ['wos'], 0),
+                    get_val(row, ['Journal Name', 'Name of the Journal'], ['journal', 'publication'], ''),
+                    get_val(row, ['Journal Scope', 'International/National'], ['scope', 'field', 'international', 'national'], ''),
+                    get_val(row, ['Vol/Issue/Page', 'Volume'], ['volume', 'issue', 'page'], ''),
+                    get_val(row, ['Month/Year', 'Month'], ['month'], ''),
+                    get_val(row, ['ISSN', 'ISSN Number'], ['issn'], ''),
+                    normalize_bool(get_val(row, ['Scopus'], ['scopus'])),
+                    normalize_bool(get_val(row, ['SCI', 'SCI/SCIE/SSCI'], ['sci', 'scie', 'ssci'])),
+                    normalize_bool(get_val(row, ['WoS', 'Web of Science'], ['wos'])),
+                    to_float(get_val(row, ['Impact Factor'], ['impact'])),
+                    to_float(get_val(row, ['Citation Score', 'Citation'], ['citation'])),
+                    get_val(row, ['SJR', 'SJR Rating'], ['sjr'], None),
+                    to_float(get_val(row, ['h-index', 'H Index', 'h index'], ['h-index', 'hindex'])),
+                    get_val(row, ['Anna Univ', 'Q1 to Q4', 'Q1-Q4', 'Quartile'], ['anna', 'quartile', 'q1'], None),
+                    get_val(row, ['Preview', 'Plotview', 'Preview Link'], ['preview', 'plotview'], None),
+                    get_val(row, ['Journal Metrics Page', 'Home Page', 'Home Page Link'], ['metrics', 'home page'], None),
+                    get_val(row, ['DOI', 'DOI Link'], ['doi'], None),
+                    get_val(row, ['Collab Scope', 'International/National Indexing', 'Collaboration Scope'], ['collab scope', 'indexing scope'], None),
+                    get_val(row, ['Collab Institution', 'National Indexing', 'Agency', 'National/International Agency'], ['collab inst', 'agency'], None),
                     get_val(row, ['Publication Type'], ['type', 'category', 'kind'], 'Journal'),
-                    get_val(row, ['Status', 'Publication Status', 'Working Status', 'Paper Status'], ['working', 'progress', 'status'], 'Published')
+                    get_val(row, ['Status', 'Publication Status', 'Working Status', 'Paper Status'], ['working', 'progress', 'status'], 'Published'),
+                    get_val(row, ['Publication Year', 'Year'], ['year', 'pub year'], None),
                 )
                 
-                # Check for essential data - skip if all important fields are missing
-                if not any([data[1], data[3], data[5], data[7]]): # Dept, Author, Title, Journal Name
+                # Check for essential data - more lenient: skip only if both title and journal name are missing
+                if not data[5] and not data[7]: 
                     continue
 
                 conn.execute("""
@@ -796,15 +906,22 @@ def upload_excel():
                         journal_status, department, author_position, author_name, collaborative_authors,
                         paper_title, publisher, journal_name, journal_scope, vol_issue_page,
                         month_year, issn_number, is_scopus, is_sci_scie_ssci, is_wos,
-                        publication_type, status
+                        impact_factor, citation_score, sjr_rating, h_index, anna_univ_list,
+                        preview_link, home_page_link, doi_link,
+                        collab_scope, collab_institution,
+                        publication_type, status, publication_year
                     )
-                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """, data)
                 count += 1
             
             conn.commit()
             conn.close()
             
+            if count == 0:
+                cols_str = ", ".join(df.columns[:10]) # Show first 10 columns for debugging
+                return jsonify({'success': False, 'error': f'No valid data rows found. Detected columns: {cols_str}. Make sure your Excel has a "Paper Title" or "Journal Name" column.'}), 400
+
             # Identify departments found for feedback
             dept_cols = [c for c in df.columns if any(kw in str(c).lower() for kw in ['dept', 'department', 'branch'])]
             depts_found = df[dept_cols[0]].dropna().unique().tolist() if not df.empty and dept_cols else []
@@ -878,6 +995,226 @@ def login_history():
     
     conn.close()
     return render_template('login_history.html', login_logs=login_logs, title=title)
+
+# ================ EXPORT FUNCTIONALITY ================
+from flask import send_file
+from io import BytesIO
+
+@app.route('/export_results', methods=['GET'])
+@login_required
+def export_results():
+    """Export filtered results to Excel or CSV"""
+    export_type = request.args.get('type', 'excel').lower()
+    
+    conn = get_db_connection()
+    
+    # Get filter parameters (same as excel_dashboard)
+    dept_filter = request.args.get('dept', '')
+    type_filter = request.args.get('type_pub', '')
+    status_filter = request.args.get('status', '')
+    author_filter = request.args.get('author', '')
+    title_filter = request.args.get('title', '')
+    publisher_filter = request.args.get('publisher', '')
+    journal_filter = request.args.get('journal_name', '')
+    scope_filter = request.args.get('scope', '')
+    issn_filter = request.args.get('issn', '')
+    scopus_filter = request.args.get('scopus', '')
+    sci_filter = request.args.get('sci', '')
+    wos_filter = request.args.get('wos', '')
+    year_filter = request.args.get('year', '')
+    collab_author_filter = request.args.get('collab_author', '')
+    journal_status_filter = request.args.get('journal_status', '')
+    
+    query = 'SELECT * FROM journals WHERE 1=1'
+    params = []
+    
+    if dept_filter:
+        query += ' AND department = ?'
+        params.append(dept_filter)
+    if type_filter:
+        query += ' AND publication_type = ?'
+        params.append(type_filter)
+    if status_filter:
+        query += ' AND status = ?'
+        params.append(status_filter)
+    if author_filter:
+        query += ' AND author_name LIKE ?'
+        params.append(f'%{author_filter}%')
+    if title_filter:
+        query += ' AND paper_title LIKE ?'
+        params.append(f'%{title_filter}%')
+    if publisher_filter:
+        query += ' AND publisher LIKE ?'
+        params.append(f'%{publisher_filter}%')
+    if journal_filter:
+        query += ' AND journal_name LIKE ?'
+        params.append(f'%{journal_filter}%')
+    if scope_filter:
+        query += ' AND journal_scope = ?'
+        params.append(scope_filter)
+    if issn_filter:
+        query += ' AND issn_number LIKE ?'
+        params.append(f'%{issn_filter}%')
+    if scopus_filter:
+        query += ' AND is_scopus = ?'
+        params.append(int(scopus_filter))
+    if sci_filter:
+        query += ' AND is_sci_scie_ssci = ?'
+        params.append(int(sci_filter))
+    if wos_filter:
+        query += ' AND is_wos = ?'
+        params.append(int(wos_filter))
+    if year_filter:
+        query += ' AND (publication_year = ? OR month_year LIKE ?)'
+        params.append(year_filter)
+        params.append(f'%{year_filter}%')
+    if collab_author_filter:
+        query += ' AND collaborative_authors LIKE ?'
+        params.append(f'%{collab_author_filter}%')
+    if journal_status_filter:
+        query += ' AND journal_status = ?'
+        params.append(journal_status_filter)
+    
+    query += ' ORDER BY department ASC, paper_title ASC'
+    journals = conn.execute(query, params).fetchall()
+    conn.close()
+    
+    # Convert to DataFrame
+    df = pd.DataFrame([dict(j) for j in journals])
+    
+    if df.empty:
+        return jsonify({'success': False, 'error': 'No data to export'}), 400
+    
+    # Reorder columns for better readability
+    column_order = [
+        'department', 'author_name', 'collaborative_authors', 'paper_title', 
+        'publisher', 'journal_name', 'journal_scope', 'publication_year', 
+        'issn_number', 'status', 'journal_status', 'publication_type',
+        'is_scopus', 'is_sci_scie_ssci', 'is_wos', 'impact_factor'
+    ]
+    
+    # Keep only columns that exist
+    existing_cols = [col for col in column_order if col in df.columns]
+    df = df[existing_cols]
+    
+    # Clean boolean columns
+    bool_cols = ['is_scopus', 'is_sci_scie_ssci', 'is_wos']
+    for col in bool_cols:
+        if col in df.columns:
+            df[col] = df[col].apply(lambda x: 'Yes' if x == 1 else 'No')
+    
+    # Generate filename with timestamp
+    from datetime import datetime
+    timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+    
+    try:
+        if export_type == 'csv':
+            # Export to CSV
+            output = BytesIO()
+            df.to_csv(output, index=False, encoding='utf-8')
+            output.seek(0)
+            return send_file(output, 
+                           mimetype='text/csv', 
+                           as_attachment=True, 
+                           download_name=f'research_data_{timestamp}.csv')
+        else:
+            # Export to Excel with proper formatting
+            from openpyxl import load_workbook
+            from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+            from openpyxl.utils import get_column_letter
+            
+            output = BytesIO()
+            with pd.ExcelWriter(output, engine='openpyxl') as writer:
+                df.to_excel(writer, sheet_name='Research Data', index=False, startrow=0)
+                
+                # Get the workbook and worksheet
+                workbook = writer.book
+                worksheet = writer.sheets['Research Data']
+                
+                # Define styles
+                header_font = Font(bold=True, color='FFFFFF', size=11)
+                header_fill = PatternFill(start_color='0070C0', end_color='0070C0', fill_type='solid')
+                header_alignment = Alignment(horizontal='center', vertical='center', wrap_text=True)
+                
+                data_alignment = Alignment(horizontal='left', vertical='top', wrap_text=True)
+                border_style = Border(
+                    left=Side(style='thin', color='D3D3D3'),
+                    right=Side(style='thin', color='D3D3D3'),
+                    top=Side(style='thin', color='D3D3D3'),
+                    bottom=Side(style='thin', color='D3D3D3')
+                )
+                
+                # Apply header formatting
+                for col_num, column_title in enumerate(df.columns, 1):
+                    cell = worksheet.cell(row=1, column=col_num)
+                    cell.font = header_font
+                    cell.fill = header_fill
+                    cell.alignment = header_alignment
+                    cell.border = border_style
+                
+                # Set column widths and apply formatting to data rows
+                column_widths = {
+                    'department': 12,
+                    'author_name': 20,
+                    'collaborative_authors': 30,
+                    'paper_title': 40,
+                    'publisher': 20,
+                    'journal_name': 25,
+                    'journal_scope': 15,
+                    'publication_year': 15,
+                    'issn_number': 15,
+                    'status': 15,
+                    'journal_status': 15,
+                    'publication_type': 15,
+                    'is_scopus': 12,
+                    'is_sci_scie_ssci': 15,
+                    'is_wos': 12,
+                    'impact_factor': 15,
+                    'vol_issue_page': 20,
+                    'month_year': 15,
+                    'author_position': 15,
+                    'collab_scope': 15,
+                    'collab_institution': 25,
+                    'citation_score': 15,
+                    'sjr_rating': 15,
+                    'h_index': 12,
+                    'anna_univ_list': 15,
+                    'preview_link': 25,
+                    'home_page_link': 25,
+                    'doi_link': 25
+                }
+                
+                # Apply column widths and data formatting
+                for col_num, column_title in enumerate(df.columns, 1):
+                    col_letter = get_column_letter(col_num)
+                    
+                    # Set column width
+                    width = column_widths.get(column_title, 18)
+                    worksheet.column_dimensions[col_letter].width = width
+                    
+                    # Apply formatting to data cells
+                    for row_num in range(2, len(df) + 2):
+                        cell = worksheet.cell(row=row_num, column=col_num)
+                        cell.alignment = data_alignment
+                        cell.border = border_style
+                
+                # Freeze header row
+                worksheet.freeze_panes = 'A2'
+                
+                # Set row height for header
+                worksheet.row_dimensions[1].height = 30
+                
+                # Set auto row height for data rows
+                for row_num in range(2, len(df) + 2):
+                    worksheet.row_dimensions[row_num].height = None  # Auto height
+            
+            output.seek(0)
+            return send_file(output, 
+                           mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 
+                           as_attachment=True, 
+                           download_name=f'research_data_{timestamp}.xlsx')
+    except Exception as e:
+        return jsonify({'success': False, 'error': str(e)}), 500
 
 # ---------------- RUN ----------------
 if __name__ == '__main__':
